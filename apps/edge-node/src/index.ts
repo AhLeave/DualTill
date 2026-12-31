@@ -8,7 +8,7 @@ import express from 'express';
 import cors from 'cors';
 import { WebSocketServer, WebSocket } from 'ws';
 import amqplib from 'amqplib';
-import { calculateOrderPricing, formatMinorCurrency, PricedOrder, VenueConfig } from '@dualtill/core';
+import { calculateOrderPricing, PricedOrder, renderEscPosReceiptText } from '@dualtill/core';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
@@ -19,7 +19,6 @@ const RABBITMQ_URL = process.env.RABBITMQ_URL ?? 'amqp://dualtill:dualtill_dev_p
 const EDGE_NODE_ID = process.env.EDGE_NODE_ID ?? 'edge-node-01';
 const PILOT_SYNC_SECRET = process.env.PILOT_SYNC_SECRET ?? '';
 
-// Local Offline-First SQLite Store
 const sqlite = new DatabaseSync(path.resolve(__dirname, '../edge-local.sqlite'));
 sqlite.exec(
   'CREATE TABLE IF NOT EXISTS venue_cache (venue_id TEXT PRIMARY KEY, bootstrap_json TEXT NOT NULL, updated_at TEXT NOT NULL);' +
@@ -32,7 +31,6 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Serve compiled POS / KDS UI over local LAN so tablets never hit HTTPS/WS Mixed-Content blocks
 const uiDistPath = path.resolve(__dirname, '../../web-ui/dist');
 if (fs.existsSync(uiDistPath)) {
   app.use(express.static(uiDistPath));
@@ -48,52 +46,6 @@ function broadcastKds(payload: unknown) {
       client.send(msg);
     }
   }
-}
-
-function renderEscPosReceipt(order: PricedOrder, venue: VenueConfig): string {
-  const cur = order.currency_code;
-  const divider = '------------------------------------------';
-  const itemLines = order.lines
-    .filter((l) => l.item_type === 'COMBO_PARENT' || l.parent_line_id === null)
-    .map((l) => {
-      if (l.item_type === 'COMBO_PARENT') {
-        const children = order.lines.filter((c) => c.parent_line_id === l.order_line_id);
-        const comboSum = children.reduce((s, c) => s + c.allocated_gross_minor, 0);
-        const childText = children.map((c) => '   + ' + c.quantity + 'x ' + c.name_snapshot).join('\n');
-        return l.quantity + 'x ' + l.name_snapshot.padEnd(26) + ' ' + formatMinorCurrency(comboSum, cur) + '\n' + childText;
-      }
-      return l.quantity + 'x ' + l.name_snapshot.padEnd(26) + ' ' + formatMinorCurrency(l.allocated_gross_minor, cur);
-    })
-    .join('\n');
-
-  const vatText = order.vat_breakdown
-    .map((v) => 'VAT ' + (v.vat_rate * 100).toFixed(1) + '% (on ' + formatMinorCurrency(v.gross_minor, cur) + '): ' + formatMinorCurrency(v.vat_minor, cur))
-    .join('\n');
-
-  const drsText =
-    order.drs_deposit_total_minor > 0
-      ? 'DRS Container Deposit (0% VAT):  ' + formatMinorCurrency(order.drs_deposit_total_minor, cur)
-      : 'DRS Container Deposit:           ' + formatMinorCurrency(0, cur) + ' (Eat-In)';
-
-  const footerQr =
-    venue.drs_takeback_exempt && venue.drs_return_map_qr_url
-      ? '\n[Take-Back Exempt Venue - Return Empty Containers]\n[ESC/POS QR]: ' + venue.drs_return_map_qr_url
-      : '';
-
-  return [
-    '=== ' + venue.name + ' ===',
-    'Order #' + order.display_number + ' | Mode: ' + order.fulfilment_mode + ' | ' + (offlineSimulated ? 'OFFLINE EDGE' : 'ONLINE'),
-    divider,
-    itemLines,
-    divider,
-    'Items Subtotal (incl. VAT):      ' + formatMinorCurrency(order.items_gross_minor, cur),
-    order.discount_total_minor > 0 ? 'Combo Bundle Savings:           -' + formatMinorCurrency(order.discount_total_minor, cur) : null,
-    drsText,
-    'TOTAL PAID:                      ' + formatMinorCurrency(order.payable_total_minor, cur),
-    divider,
-    vatText,
-    footerQr,
-  ].filter(Boolean).join('\n');
 }
 
 function triggerCoasterPager(pagerNumber: string, displayNumber: string) {
@@ -176,7 +128,7 @@ app.post('/edge/orders', async (req, res) => {
       .prepare('INSERT INTO local_orders (order_id, venue_id, order_json, kds_status, sync_status, created_at) VALUES (?, ?, ?, \'NEW\', \'PENDING\', ?)')
       .run(priced.order_id, priced.venue_id, JSON.stringify(priced), priced.placed_at);
 
-    const receiptText = renderEscPosReceipt(priced, boot.venue);
+    const receiptText = renderEscPosReceiptText(priced, boot.venue, offlineSimulated ? 'OFFLINE EDGE' : 'ONLINE EDGE');
     console.log('\n[EDGE ESC/POS SPOOLER]\n' + receiptText + '\n');
 
     broadcastKds({ type: 'KDS_NEW_ORDER', order: priced, kds_status: 'NEW' });
@@ -287,8 +239,8 @@ async function subscribeCloudWebOrders() {
   });
 }
 
-server.listen(EDGE_PORT, async () => {
-  console.log('[DualTill Edge Node] HTTP + KDS WebSocket listening on http://localhost:' + EDGE_PORT);
+server.listen(EDGE_PORT, '0.0.0.0', async () => {
+  console.log('[DualTill Edge Node] HTTP + KDS WebSocket listening on http://0.0.0.0:' + EDGE_PORT);
   try {
     await subscribeCloudWebOrders();
   } catch (err) {

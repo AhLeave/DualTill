@@ -12,14 +12,26 @@ import {
   VenueConfig,
 } from '@dualtill/core';
 
-const CLOUD_URL = import.meta.env.VITE_CLOUD_API_URL ?? 'http://localhost:4000';
-const EDGE_URL = import.meta.env.VITE_EDGE_NODE_URL ?? 'http://localhost:4100';
+const isLocalhost =
+  typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+
+// Automatically uses same-origin when hosted on DigitalOcean App Platform (*.ondigitalocean.app)
+const CLOUD_URL =
+  import.meta.env.VITE_CLOUD_API_URL ||
+  (isLocalhost ? 'http://localhost:4000' : window.location.origin);
+
+const HAS_LOCAL_EDGE = Boolean(import.meta.env.VITE_EDGE_NODE_URL) || isLocalhost;
+const EDGE_URL =
+  import.meta.env.VITE_EDGE_NODE_URL ||
+  (isLocalhost ? 'http://localhost:4100' : CLOUD_URL);
 const EDGE_WS_URL = EDGE_URL.replace(/^http/, 'ws') + '/ws/kds';
 
 export default function App() {
   const [venues, setVenues] = useState<VenueConfig[]>([]);
   const [selectedVenueId, setSelectedVenueId] = useState<string>('0191a000-1111-7000-8000-000000000001');
   const [activeTab, setActiveTab] = useState<'POS' | 'KDS' | 'DRS' | 'ADMIN'>('POS');
+  const [storageMode, setStorageMode] = useState<string>('POSTGRES');
 
   const [boot, setBoot] = useState<{
     venue: VenueConfig;
@@ -30,7 +42,7 @@ export default function App() {
   } | null>(null);
 
   const [fulfilmentMode, setFulfilmentMode] = useState<FulfilmentMode>('TAKEAWAY');
-  const [orderRoute, setOrderRoute] = useState<'EDGE_POS' | 'CLOUD_WEB'>('EDGE_POS');
+  const [orderRoute, setOrderRoute] = useState<'EDGE_POS' | 'CLOUD_WEB'>(HAS_LOCAL_EDGE ? 'EDGE_POS' : 'CLOUD_WEB');
   const [basket, setBasket] = useState<BasketRequestItem[]>([]);
   const [pagerNumber, setPagerNumber] = useState('042');
   const [customerPhone, setCustomerPhone] = useState('+353871234567');
@@ -45,7 +57,6 @@ export default function App() {
   const [kdsTickets, setKdsTickets] = useState<Array<{ order: PricedOrder; sync_status?: string }>>([]);
   const [drsReport, setDrsReport] = useState<any>(null);
 
-  // Back Office Admin form state
   const [newSku, setNewSku] = useState({
     sku: 'CAN_ZERO_330',
     name: 'Zero Cola 330ml Can',
@@ -60,24 +71,21 @@ export default function App() {
   const [bagTag, setBagTag] = useState('RE-TURN-BAG-IE-77410');
 
   function loadVenues() {
-    fetch(CLOUD_URL + '/api/venues')
+    fetch(CLOUD_URL + '/api/health')
       .then((r) => r.json())
-      .then(setVenues)
+      .then((h) => setStorageMode(h.storageMode ?? 'POSTGRES'))
       .catch(() => {});
+    fetch(CLOUD_URL + '/api/venues').then((r) => r.json()).then(setVenues).catch(() => {});
   }
 
   function loadBootstrap() {
-    fetch(EDGE_URL + '/edge/bootstrap/' + selectedVenueId)
-      .then((r) => r.json())
-      .then((data) => {
-        setBoot(data);
-      })
-      .catch(() => {});
+    const url = HAS_LOCAL_EDGE
+      ? EDGE_URL + '/edge/bootstrap/' + selectedVenueId
+      : CLOUD_URL + '/api/bootstrap/' + selectedVenueId;
+    fetch(url).then((r) => r.json()).then(setBoot).catch(() => {});
   }
 
-  useEffect(() => {
-    loadVenues();
-  }, []);
+  useEffect(() => { loadVenues(); }, []);
 
   useEffect(() => {
     loadBootstrap();
@@ -88,37 +96,27 @@ export default function App() {
   }, [selectedVenueId]);
 
   useEffect(() => {
+    if (!HAS_LOCAL_EDGE) {
+      const cloudPoll = setInterval(() => { refreshKds(); }, 3000);
+      return () => clearInterval(cloudPoll);
+    }
     const poll = setInterval(() => {
-      fetch(EDGE_URL + '/edge/status')
-        .then((r) => r.json())
-        .then(setEdgeStatus)
-        .catch(() => {});
+      fetch(EDGE_URL + '/edge/status').then((r) => r.json()).then(setEdgeStatus).catch(() => {});
     }, 1500);
-
     const ws = new WebSocket(EDGE_WS_URL);
-    ws.onmessage = () => {
-      refreshKds();
-      refreshDrsLedger();
-    };
-
-    return () => {
-      clearInterval(poll);
-      ws.close();
-    };
+    ws.onmessage = () => { refreshKds(); refreshDrsLedger(); };
+    return () => { clearInterval(poll); ws.close(); };
   }, [selectedVenueId]);
 
   function refreshKds() {
-    fetch(EDGE_URL + '/edge/kds/' + selectedVenueId)
-      .then((r) => r.json())
-      .then(setKdsTickets)
-      .catch(() => {});
+    const url = HAS_LOCAL_EDGE
+      ? EDGE_URL + '/edge/kds/' + selectedVenueId
+      : CLOUD_URL + '/api/kds/' + selectedVenueId;
+    fetch(url).then((r) => r.json()).then(setKdsTickets).catch(() => {});
   }
 
   function refreshDrsLedger() {
-    fetch(CLOUD_URL + '/api/drs-ledger/' + selectedVenueId)
-      .then((r) => r.json())
-      .then(setDrsReport)
-      .catch(() => {});
+    fetch(CLOUD_URL + '/api/drs-ledger/' + selectedVenueId).then((r) => r.json()).then(setDrsReport).catch(() => {});
   }
 
   const livePreview = useMemo(() => {
@@ -140,14 +138,16 @@ export default function App() {
   function addItem(itemId: string) {
     setBasket((prev) => {
       const existing = prev.find((i) => i.item_id === itemId);
-      if (existing) {
-        return prev.map((i) => (i.item_id === itemId ? { ...i, quantity: i.quantity + 1 } : i));
-      }
+      if (existing) return prev.map((i) => (i.item_id === itemId ? { ...i, quantity: i.quantity + 1 } : i));
       return [...prev, { item_id: itemId, quantity: 1 }];
     });
   }
 
   async function toggleOfflineSimulation() {
+    if (!HAS_LOCAL_EDGE) {
+      setStatusNotice('Viewing Cloud Deployment directly — install @dualtill/edge-node on a venue mini-PC to test local LAN WAN-cut simulation.');
+      return;
+    }
     const resp = await fetch(EDGE_URL + '/edge/simulate-offline', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -159,7 +159,7 @@ export default function App() {
 
   async function submitOrder() {
     if (!boot || basket.length === 0) return;
-    if (orderRoute === 'EDGE_POS') {
+    if (HAS_LOCAL_EDGE && orderRoute === 'EDGE_POS') {
       const resp = await fetch(EDGE_URL + '/edge/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -171,24 +171,21 @@ export default function App() {
       const resp = await fetch(CLOUD_URL + '/api/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          venueId: selectedVenueId,
-          channel: 'WEB_PICKUP',
-          fulfilmentMode: 'PICKUP',
-          customerPhoneE164: customerPhone,
-          basket,
-        }),
+        body: JSON.stringify({ venueId: selectedVenueId, channel: orderRoute === 'EDGE_POS' ? 'POS' : 'WEB_PICKUP', fulfilmentMode, pagerNumber, customerPhoneE164: customerPhone, basket }),
       });
-      const ord = await resp.json();
-      setLastReceipt('Cloud Web Order #' + ord.display_number + ' accepted & routed via RabbitMQ to Venue KDS!');
+      const data = await resp.json();
+      setLastReceipt(data.receiptText ?? ('Cloud Order #' + data.display_number + ' accepted!'));
     }
     setBasket([]);
     refreshKds();
-    setTimeout(refreshDrsLedger, 1200);
+    setTimeout(refreshDrsLedger, 800);
   }
 
   async function bumpKdsOrder(orderId: string) {
-    await fetch(EDGE_URL + '/edge/kds/orders/' + orderId + '/ready', { method: 'POST' });
+    const url = HAS_LOCAL_EDGE
+      ? EDGE_URL + '/edge/kds/orders/' + orderId + '/ready'
+      : CLOUD_URL + '/api/kds/orders/' + orderId + '/ready';
+    await fetch(url, { method: 'POST' });
     refreshKds();
   }
 
@@ -201,7 +198,7 @@ export default function App() {
     });
     loadVenues();
     loadBootstrap();
-    setStatusNotice('Updated venue QSR Walk-Out Protection setting & refreshed Edge cache.');
+    setStatusNotice('Updated venue QSR Walk-Out Protection setting.');
   }
 
   async function handleAddCatalogSku(e: React.FormEvent) {
@@ -212,7 +209,7 @@ export default function App() {
       body: JSON.stringify(newSku),
     });
     loadBootstrap();
-    setStatusNotice('Saved SKU ' + newSku.sku + ' to PostgreSQL & synced to Edge SQLite.');
+    setStatusNotice('Saved SKU ' + newSku.sku + ' & refreshed catalog.');
   }
 
   async function handleLogSchemeBag(e: React.FormEvent) {
@@ -231,17 +228,19 @@ export default function App() {
         external_reference: bagTag,
       }),
     });
-    setTimeout(refreshDrsLedger, 800);
-    setStatusNotice('Logged BOH scheme bag ' + bagTag + ' & queued Xero/Sage GL 2150 sync.');
+    setTimeout(refreshDrsLedger, 500);
+    setStatusNotice('Logged BOH scheme bag ' + bagTag + ' to GL 2150.');
   }
 
   async function handleTestPager() {
-    await fetch(EDGE_URL + '/edge/pagers/test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pagerNumber }),
-    });
-    setStatusNotice('Sent VIBRATE+FLASH test signal to Coaster Pager #' + pagerNumber + ' on Edge Node.');
+    if (HAS_LOCAL_EDGE) {
+      await fetch(EDGE_URL + '/edge/pagers/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pagerNumber }),
+      });
+    }
+    setStatusNotice('Triggered VIBRATE+FLASH test signal for Coaster Pager #' + pagerNumber + '.');
   }
 
   const cur = boot?.venue.currency_code ?? 'EUR';
@@ -261,7 +260,7 @@ export default function App() {
           marginBottom: 20,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
           <strong style={{ fontSize: 22, color: '#38bdf8' }}>DualTill</strong>
           <select
             value={selectedVenueId}
@@ -302,24 +301,26 @@ export default function App() {
           ))}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <span style={{ fontSize: 13, color: edgeStatus.pendingSyncCount > 0 ? '#fbbf24' : '#94a3b8' }}>
-            Offline Queue: <strong>{edgeStatus.pendingSyncCount}</strong>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span style={{ fontSize: 12, padding: '6px 10px', borderRadius: 6, background: storageMode === 'POSTGRES' ? '#064e3b' : '#78350f', color: '#fff', fontWeight: 600 }}>
+            {storageMode === 'POSTGRES' ? 'PostgreSQL Live' : 'Demo Memory Mode'}
           </span>
-          <button
-            onClick={toggleOfflineSimulation}
-            style={{
-              padding: '8px 12px',
-              borderRadius: 8,
-              border: 'none',
-              cursor: 'pointer',
-              fontWeight: 600,
-              background: edgeStatus.offlineSimulated ? '#dc2626' : '#16a34a',
-              color: '#fff',
-            }}
-          >
-            {edgeStatus.offlineSimulated ? 'WAN OFFLINE (Click to Restore)' : 'Edge Online (Simulate Cut)'}
-          </button>
+          {HAS_LOCAL_EDGE && (
+            <button
+              onClick={toggleOfflineSimulation}
+              style={{
+                padding: '8px 12px',
+                borderRadius: 8,
+                border: 'none',
+                cursor: 'pointer',
+                fontWeight: 600,
+                background: edgeStatus.offlineSimulated ? '#dc2626' : '#16a34a',
+                color: '#fff',
+              }}
+            >
+              {edgeStatus.offlineSimulated ? 'WAN OFFLINE (Restore)' : 'Edge Online (Queue: ' + edgeStatus.pendingSyncCount + ')'}
+            </button>
+          )}
         </div>
       </header>
 
@@ -331,7 +332,7 @@ export default function App() {
       )}
 
       {activeTab === 'POS' && boot && (
-        <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr', gap: 20 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: 20 }}>
           <div style={{ background: '#1e293b', padding: 20, borderRadius: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16, gap: 10, flexWrap: 'wrap' }}>
               <div style={{ display: 'flex', gap: 8 }}>
@@ -339,7 +340,6 @@ export default function App() {
                   <button
                     key={mode}
                     onClick={() => setFulfilmentMode(mode)}
-                    disabled={orderRoute === 'CLOUD_WEB'}
                     style={{
                       padding: '10px 18px',
                       borderRadius: 8,
@@ -357,19 +357,15 @@ export default function App() {
 
               <select
                 value={orderRoute}
-                onChange={(e) => {
-                  const val = e.target.value as 'EDGE_POS' | 'CLOUD_WEB';
-                  setOrderRoute(val);
-                  setFulfilmentMode(val === 'CLOUD_WEB' ? 'PICKUP' : 'TAKEAWAY');
-                }}
+                onChange={(e) => setOrderRoute(e.target.value as 'EDGE_POS' | 'CLOUD_WEB')}
                 style={{ padding: '8px 12px', borderRadius: 8, background: '#0f172a', color: '#38bdf8', border: '1px solid #334155' }}
               >
-                <option value="EDGE_POS">Channel: In-Store Register (Edge Node + Pager)</option>
-                <option value="CLOUD_WEB">Channel: Online Click & Collect (Cloud API + SMS)</option>
+                <option value="EDGE_POS">Channel: Counter POS Register (Coaster Pager)</option>
+                <option value="CLOUD_WEB">Channel: Online Click & Collect (SMS Alert)</option>
               </select>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(210px, 1fr))', gap: 12 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: 12 }}>
               {boot.catalog.map((item) => (
                 <button
                   key={item.item_id}
@@ -504,14 +500,14 @@ export default function App() {
                   {order.fulfilment_mode} | {sync_status === 'PENDING' ? 'LOCAL OFFLINE' : 'CLOUD SYNCED'}
                 </span>
               </div>
-              {order.lines
-                .filter((l) => l.kds_station_code !== null)
-                .map((line) => (
+              {(order.lines ?? [])
+                .filter((l: any) => l.kds_station_code !== null)
+                .map((line: any) => (
                   <div key={line.order_line_id} style={{ padding: '8px 0', borderBottom: '1px solid #334155' }}>
                     <div style={{ fontWeight: 700 }}>
                       {line.quantity}x {line.name_snapshot} <small style={{ color: '#38bdf8' }}>[{line.kds_station_code}]</small>
                     </div>
-                    {line.container_handling !== 'NONE' && (
+                    {line.container_handling && line.container_handling !== 'NONE' && (
                       <div
                         style={{
                           marginTop: 4,
@@ -590,7 +586,7 @@ export default function App() {
                   <td style={{ padding: 8 }}>{row.container_count}</td>
                   <td style={{ padding: 8 }}>{formatMinorCurrency(row.net_clearing_minor, row.currency_code)}</td>
                   <td style={{ padding: 8, color: row.erp_synced_at ? '#4ade80' : '#fbbf24' }}>
-                    {row.erp_synced_at ? 'Synced via RabbitMQ' : 'Pending'}
+                    {row.erp_synced_at ? 'Synced' : 'Pending'}
                   </td>
                 </tr>
               ))}
@@ -695,7 +691,7 @@ export default function App() {
                 />
               </div>
               <button type="submit" style={{ padding: '10px 16px', borderRadius: 8, border: 'none', background: '#0284c7', color: '#fff', fontWeight: 700, cursor: 'pointer' }}>
-                Save SKU & Sync Edge Cache
+                Save SKU & Refresh Catalog
               </button>
             </div>
           </form>

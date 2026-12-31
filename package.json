@@ -7,22 +7,26 @@
     "url": "https://github.com/AhLeave/DualTill.git"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=22.0.0"
   },
   "workspaces": [
     "packages/*",
     "apps/*"
   ],
   "scripts": {
+    "build": "npm run build -w @dualtill/web-ui",
+    "build:ui": "npm run build -w @dualtill/web-ui",
+    "start": "npm run start -w @dualtill/cloud-api",
     "infra:up": "docker compose up -d",
     "infra:down": "docker compose down",
-    "build:ui": "npm run build -w @dualtill/web-ui",
     "dev": "concurrently -n CLOUD,EDGE,UI -c cyan,yellow,green \"npm run dev -w @dualtill/cloud-api\" \"npm run dev -w @dualtill/edge-node\" \"npm run dev -w @dualtill/web-ui\""
+  },
+  "dependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
   },
   "devDependencies": {
     "@types/node": "^22.13.4",
-    "concurrently": "^9.1.2",
-    "tsx": "^4.19.2",
-    "typescript": "^5.7.3"
+    "concurrently": "^9.1.2"
   }
 }

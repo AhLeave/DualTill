@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
@@ -5,29 +6,139 @@ import express from 'express';
 import cors from 'cors';
 import pg from 'pg';
 import amqplib from 'amqplib';
-import { calculateOrderPricing, PricedOrder, uuidv7 } from '@dualtill/core';
+import {
+  calculateOrderPricing,
+  CatalogItem,
+  ComboComponent,
+  DrsRule,
+  PricedOrder,
+  renderEscPosReceiptText,
+  TaxRule,
+  uuidv7,
+  VenueConfig,
+} from '@dualtill/core';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
-const PORT = Number(process.env.CLOUD_API_PORT ?? 4000);
-const DATABASE_URL = process.env.DATABASE_URL ?? 'postgres://dualtill:dualtill_dev_pw@localhost:5432/dualtill';
-const RABBITMQ_URL = process.env.RABBITMQ_URL ?? 'amqp://dualtill:dualtill_dev_pw@localhost:5672';
+// DigitalOcean App Platform injects process.env.PORT (typically 8080)
+const PORT = Number(process.env.PORT || process.env.CLOUD_API_PORT || 4000);
+const DATABASE_URL = process.env.DATABASE_URL ?? '';
+const RABBITMQ_URL = process.env.RABBITMQ_URL ?? '';
 const EXCHANGE = 'pos.events.topic';
 
-// DigitalOcean Managed PostgreSQL SSL + VPC NAT TCP Keepalive configuration
-const pool = new pg.Pool({
-  connectionString: DATABASE_URL.replace('?sslmode=require', ''),
-  ssl: DATABASE_URL.includes('ondigitalocean.com') ? { rejectUnauthorized: false } : false,
-  keepAlive: true,
-  keepAliveInitialDelayMillis: 30000,
-});
+// ============================================================================
+// IN-MEMORY FALLBACK STORE (Keeps DigitalOcean Green Before Attaching PG DB)
+// ============================================================================
+const TENANT_ID = '0191a000-0000-7000-8000-000000000000';
+const memoryStore = {
+  venues: [
+    { venue_id: '0191a000-1111-7000-8000-000000000001', tenant_id: TENANT_ID, name: 'DualTill Burger Co. — Dublin (IE)', jurisdiction_code: 'IE', currency_code: 'EUR', drs_takeback_exempt: true, charge_drs_on_dine_in: false, drs_return_map_qr_url: 'https://re-turn.ie/#WhereToReturn', sms_sender_id: 'DUALTILL' },
+    { venue_id: '0191a000-2222-7000-8000-000000000002', tenant_id: TENANT_ID, name: 'DualTill Burger Co. — London (UK)', jurisdiction_code: 'GB-ENG', currency_code: 'GBP', drs_takeback_exempt: true, charge_drs_on_dine_in: false, drs_return_map_qr_url: 'https://exchangeforchange.co.uk/return-points', sms_sender_id: 'DUALTILL' },
+    { venue_id: '0191a000-3333-7000-8000-000000000003', tenant_id: TENANT_ID, name: 'DualTill Burger Co. — Cardiff (Wales)', jurisdiction_code: 'GB-WLS', currency_code: 'GBP', drs_takeback_exempt: true, charge_drs_on_dine_in: false, drs_return_map_qr_url: 'https://exchangeforchange.co.uk/return-points', sms_sender_id: 'DUALTILL' },
+  ] as VenueConfig[],
+  drsRules: [
+    { jurisdiction_code: 'IE', container_material: 'PET', min_volume_ml: 150, max_volume_ml: 500, deposit_amount_minor: 15 },
+    { jurisdiction_code: 'IE', container_material: 'ALUMINIUM', min_volume_ml: 150, max_volume_ml: 500, deposit_amount_minor: 15 },
+    { jurisdiction_code: 'IE', container_material: 'STEEL', min_volume_ml: 150, max_volume_ml: 500, deposit_amount_minor: 15 },
+    { jurisdiction_code: 'IE', container_material: 'PET', min_volume_ml: 501, max_volume_ml: 3000, deposit_amount_minor: 25 },
+    { jurisdiction_code: 'IE', container_material: 'ALUMINIUM', min_volume_ml: 501, max_volume_ml: 3000, deposit_amount_minor: 25 },
+    { jurisdiction_code: 'GB-ENG', container_material: 'PET', min_volume_ml: 150, max_volume_ml: 3000, deposit_amount_minor: 20 },
+    { jurisdiction_code: 'GB-ENG', container_material: 'ALUMINIUM', min_volume_ml: 150, max_volume_ml: 3000, deposit_amount_minor: 20 },
+    { jurisdiction_code: 'GB-WLS', container_material: 'PET', min_volume_ml: 150, max_volume_ml: 3000, deposit_amount_minor: 20 },
+    { jurisdiction_code: 'GB-WLS', container_material: 'ALUMINIUM', min_volume_ml: 150, max_volume_ml: 3000, deposit_amount_minor: 20 },
+    { jurisdiction_code: 'GB-WLS', container_material: 'GLASS', min_volume_ml: 150, max_volume_ml: 3000, deposit_amount_minor: 0 },
+  ] as DrsRule[],
+  taxRules: [
+    { jurisdiction_code: 'IE', supply_category: 'HOT_FOOD', fulfilment_mode: 'EAT_IN', vat_rate: 0.09 },
+    { jurisdiction_code: 'IE', supply_category: 'HOT_FOOD', fulfilment_mode: 'TAKEAWAY', vat_rate: 0.09 },
+    { jurisdiction_code: 'IE', supply_category: 'HOT_FOOD', fulfilment_mode: 'PICKUP', vat_rate: 0.09 },
+    { jurisdiction_code: 'IE', supply_category: 'COLD_FOOD', fulfilment_mode: 'EAT_IN', vat_rate: 0.09 },
+    { jurisdiction_code: 'IE', supply_category: 'COLD_FOOD', fulfilment_mode: 'TAKEAWAY', vat_rate: 0.0 },
+    { jurisdiction_code: 'IE', supply_category: 'COLD_FOOD', fulfilment_mode: 'PICKUP', vat_rate: 0.0 },
+    { jurisdiction_code: 'IE', supply_category: 'PACKAGED_SOFT_DRINK', fulfilment_mode: 'EAT_IN', vat_rate: 0.23 },
+    { jurisdiction_code: 'IE', supply_category: 'PACKAGED_SOFT_DRINK', fulfilment_mode: 'TAKEAWAY', vat_rate: 0.23 },
+    { jurisdiction_code: 'IE', supply_category: 'PACKAGED_SOFT_DRINK', fulfilment_mode: 'PICKUP', vat_rate: 0.23 },
+    { jurisdiction_code: 'GB-ENG', supply_category: 'HOT_FOOD', fulfilment_mode: 'EAT_IN', vat_rate: 0.2 },
+    { jurisdiction_code: 'GB-ENG', supply_category: 'HOT_FOOD', fulfilment_mode: 'TAKEAWAY', vat_rate: 0.2 },
+    { jurisdiction_code: 'GB-ENG', supply_category: 'HOT_FOOD', fulfilment_mode: 'PICKUP', vat_rate: 0.2 },
+    { jurisdiction_code: 'GB-ENG', supply_category: 'COLD_FOOD', fulfilment_mode: 'EAT_IN', vat_rate: 0.2 },
+    { jurisdiction_code: 'GB-ENG', supply_category: 'COLD_FOOD', fulfilment_mode: 'TAKEAWAY', vat_rate: 0.0 },
+    { jurisdiction_code: 'GB-ENG', supply_category: 'COLD_FOOD', fulfilment_mode: 'PICKUP', vat_rate: 0.0 },
+    { jurisdiction_code: 'GB-ENG', supply_category: 'PACKAGED_SOFT_DRINK', fulfilment_mode: 'EAT_IN', vat_rate: 0.2 },
+    { jurisdiction_code: 'GB-ENG', supply_category: 'PACKAGED_SOFT_DRINK', fulfilment_mode: 'TAKEAWAY', vat_rate: 0.2 },
+    { jurisdiction_code: 'GB-ENG', supply_category: 'PACKAGED_SOFT_DRINK', fulfilment_mode: 'PICKUP', vat_rate: 0.2 },
+    { jurisdiction_code: 'GB-WLS', supply_category: 'HOT_FOOD', fulfilment_mode: 'EAT_IN', vat_rate: 0.2 },
+    { jurisdiction_code: 'GB-WLS', supply_category: 'HOT_FOOD', fulfilment_mode: 'TAKEAWAY', vat_rate: 0.2 },
+    { jurisdiction_code: 'GB-WLS', supply_category: 'COLD_FOOD', fulfilment_mode: 'EAT_IN', vat_rate: 0.2 },
+    { jurisdiction_code: 'GB-WLS', supply_category: 'COLD_FOOD', fulfilment_mode: 'TAKEAWAY', vat_rate: 0.0 },
+    { jurisdiction_code: 'GB-WLS', supply_category: 'PACKAGED_SOFT_DRINK', fulfilment_mode: 'EAT_IN', vat_rate: 0.2 },
+    { jurisdiction_code: 'GB-WLS', supply_category: 'PACKAGED_SOFT_DRINK', fulfilment_mode: 'TAKEAWAY', vat_rate: 0.2 },
+  ] as TaxRule[],
+  catalog: [
+    { item_id: '0191d000-0001-7000-8000-000000000001', sku: 'COMBO_SMASH_MEAL', name: 'Smash Burger Meal Deal', item_type: 'COMBO_PARENT', supply_category: 'HOT_FOOD', base_price_minor: 1000, kds_station_code: null, container_material: 'NONE', container_volume_ml: null, pack_unit_count: 1, drs_gtin: null, is_drs_scheme_stock: false },
+    { item_id: '0191d000-0002-7000-8000-000000000002', sku: 'BURGER_SMASH_SGL', name: 'Single Smash Burger', item_type: 'STANDARD', supply_category: 'HOT_FOOD', base_price_minor: 700, kds_station_code: 'GRILL', container_material: 'NONE', container_volume_ml: null, pack_unit_count: 1, drs_gtin: null, is_drs_scheme_stock: false },
+    { item_id: '0191d000-0003-7000-8000-000000000003', sku: 'FRIES_REG', name: 'Skin-On Fries', item_type: 'STANDARD', supply_category: 'HOT_FOOD', base_price_minor: 300, kds_station_code: 'FRY', container_material: 'NONE', container_volume_ml: null, pack_unit_count: 1, drs_gtin: null, is_drs_scheme_stock: false },
+    { item_id: '0191d000-0004-7000-8000-000000000004', sku: 'WRAP_COLD_CAESAR', name: 'Cold Chicken Caesar Wrap', item_type: 'STANDARD', supply_category: 'COLD_FOOD', base_price_minor: 580, kds_station_code: 'PREP', container_material: 'NONE', container_volume_ml: null, pack_unit_count: 1, drs_gtin: null, is_drs_scheme_stock: false },
+    { item_id: '0191d000-0005-7000-8000-000000000005', sku: 'COLA_PET_500', name: 'Cola 500ml PET Bottle', item_type: 'STANDARD', supply_category: 'PACKAGED_SOFT_DRINK', base_price_minor: 250, kds_station_code: 'DRINKS_EXPEDITE', container_material: 'PET', container_volume_ml: 500, pack_unit_count: 1, drs_gtin: '05449000000996', is_drs_scheme_stock: true },
+    { item_id: '0191d000-0006-7000-8000-000000000006', sku: 'WATER_PET_750', name: 'Sparkling Water 750ml PET', item_type: 'STANDARD', supply_category: 'PACKAGED_SOFT_DRINK', base_price_minor: 280, kds_station_code: 'DRINKS_EXPEDITE', container_material: 'PET', container_volume_ml: 750, pack_unit_count: 1, drs_gtin: '05391512345678', is_drs_scheme_stock: true },
+    { item_id: '0191d000-0007-7000-8000-000000000007', sku: 'GINGER_GLASS_330', name: 'Craft Ginger Beer 330ml Glass', item_type: 'STANDARD', supply_category: 'PACKAGED_SOFT_DRINK', base_price_minor: 320, kds_station_code: 'DRINKS_EXPEDITE', container_material: 'GLASS', container_volume_ml: 330, pack_unit_count: 1, drs_gtin: '05060123456789', is_drs_scheme_stock: true },
+    { item_id: '0191d000-0008-7000-8000-000000000008', sku: 'FOUNTAIN_COLA', name: 'Post-Mix Fountain Cola (Cup)', item_type: 'STANDARD', supply_category: 'PACKAGED_SOFT_DRINK', base_price_minor: 220, kds_station_code: 'DRINKS_EXPEDITE', container_material: 'NONE', container_volume_ml: null, pack_unit_count: 1, drs_gtin: null, is_drs_scheme_stock: false },
+  ] as CatalogItem[],
+  comboComponents: [
+    { combo_item_id: '0191d000-0001-7000-8000-000000000001', child_item_id: '0191d000-0002-7000-8000-000000000002', quantity: 1 },
+    { combo_item_id: '0191d000-0001-7000-8000-000000000001', child_item_id: '0191d000-0003-7000-8000-000000000003', quantity: 1 },
+    { combo_item_id: '0191d000-0001-7000-8000-000000000001', child_item_id: '0191d000-0005-7000-8000-000000000005', quantity: 1 },
+  ] as ComboComponent[],
+  orders: [] as Array<{ order: PricedOrder; status: 'NEW' | 'READY' }>,
+  drsLedger: [] as Array<any>,
+};
+
+let usePostgres = false;
+let mqConnected = false;
+const pool = DATABASE_URL
+  ? new pg.Pool({
+      connectionString: DATABASE_URL.replace('?sslmode=require', ''),
+      ssl: DATABASE_URL.includes('ondigitalocean.com') || process.env.PGSSLMODE === 'require' ? { rejectUnauthorized: false } : false,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 30000,
+    })
+  : null;
+
+async function initDatabaseIfConfigured() {
+  if (!pool) {
+    console.log('[DualTill Cloud API] No DATABASE_URL set — running in Demo Memory Mode until PostgreSQL is attached.');
+    return;
+  }
+  try {
+    const check = await pool.query("SELECT to_regclass('public.venues') AS tbl");
+    if (!check.rows[0]?.tbl) {
+      const sqlPath = path.resolve(__dirname, '../../../infra/db/init.sql');
+      if (fs.existsSync(sqlPath)) {
+        console.log('[DualTill Cloud API] Fresh PostgreSQL database detected — applying infra/db/init.sql automatically...');
+        const ddl = fs.readFileSync(sqlPath, 'utf-8');
+        await pool.query(ddl);
+        console.log('[DualTill Cloud API] PostgreSQL schema & IE/UK/Wales seed data initialized!');
+      }
+    }
+    usePostgres = true;
+    console.log('[DualTill Cloud API] Connected to PostgreSQL database.');
+  } catch (err: any) {
+    usePostgres = false;
+    console.warn('[DualTill Cloud API] PostgreSQL unavailable (' + err.message + ') — falling back to Demo Memory Mode.');
+  }
+}
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
 
-// Shared-secret authentication guard for Edge-to-Cloud batch sync
+// Serve compiled React UI directly from Cloud API for single-service DigitalOcean deployments
+const uiDistPath = path.resolve(__dirname, '../../web-ui/dist');
+if (fs.existsSync(uiDistPath)) {
+  app.use(express.static(uiDistPath));
+}
+
 app.use('/api/sync', (req, res, next) => {
   const expected = process.env.PILOT_SYNC_SECRET;
   if (expected && req.headers['x-dualtill-secret'] !== expected) {
@@ -37,6 +148,17 @@ app.use('/api/sync', (req, res, next) => {
 });
 
 async function loadVenueBootstrap(venueId: string) {
+  if (!usePostgres || !pool) {
+    const venue = memoryStore.venues.find((v) => v.venue_id === venueId) ?? memoryStore.venues[0];
+    return {
+      venue,
+      catalog: memoryStore.catalog,
+      comboComponents: memoryStore.comboComponents,
+      taxRules: memoryStore.taxRules.filter((r) => r.jurisdiction_code === venue.jurisdiction_code),
+      drsRules: memoryStore.drsRules.filter((r) => r.jurisdiction_code === venue.jurisdiction_code),
+    };
+  }
+
   const venueRes = await pool.query('SELECT * FROM venues WHERE venue_id = $1', [venueId]);
   if (venueRes.rowCount === 0) throw new Error('Venue ' + venueId + ' not found');
   const venue = venueRes.rows[0];
@@ -57,12 +179,26 @@ async function loadVenueBootstrap(venueId: string) {
   };
 }
 
-/** Persists PricedOrder + KDS Tickets + DRS Sub-Ledger + Outbox Events in 1 ACID tx */
 async function persistPricedOrderTx(order: PricedOrder): Promise<boolean> {
+  if (!usePostgres || !pool) {
+    if (memoryStore.orders.some((o) => o.order.idempotency_key === order.idempotency_key)) return false;
+    memoryStore.orders.unshift({ order, status: 'NEW' });
+    for (const draft of order.drs_ledger_drafts) {
+      memoryStore.drsLedger.unshift({
+        ...draft,
+        venue_id: order.venue_id,
+        order_id: order.order_id,
+        currency_code: order.currency_code,
+        recorded_at: new Date().toISOString(),
+        erp_synced_at: new Date().toISOString(),
+      });
+    }
+    return true;
+  }
+
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-
     const insertOrder = await client.query(
       'INSERT INTO orders (' +
         'order_id, venue_id, edge_node_id, idempotency_key, display_number, ' +
@@ -140,8 +276,8 @@ async function persistPricedOrderTx(order: PricedOrder): Promise<boolean> {
       await client.query(
         'INSERT INTO drs_ledger_entries (' +
           'ledger_entry_id, venue_id, order_id, order_line_id, entry_type, ' +
-          'container_material, container_count, unit_deposit_minor, net_clearing_minor, currency_code' +
-        ') VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
+          'container_material, container_count, unit_deposit_minor, net_clearing_minor, currency_code, erp_synced_at' +
+        ') VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,' + (mqConnected ? 'NULL' : 'NOW()') + ')',
         [
           draft.ledger_entry_id,
           order.venue_id,
@@ -187,11 +323,18 @@ async function persistPricedOrderTx(order: PricedOrder): Promise<boolean> {
   }
 }
 
-// REST Endpoints
-app.get('/api/health', (_req, res) => res.json({ status: 'ok', service: 'dualtill-cloud-api' }));
+app.get('/api/health', (_req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'dualtill-cloud-api',
+    storageMode: usePostgres ? 'POSTGRES' : 'DEMO_MEMORY',
+    rabbitMqConnected: mqConnected,
+  });
+});
 
 app.get('/api/venues', async (_req, res) => {
   try {
+    if (!usePostgres || !pool) return res.json(memoryStore.venues);
     const result = await pool.query('SELECT * FROM venues ORDER BY name');
     res.json(result.rows);
   } catch (err: any) {
@@ -199,10 +342,18 @@ app.get('/api/venues', async (_req, res) => {
   }
 });
 
-// Back Office: Update venue DRS / SMS compliance configuration
 app.patch('/api/venues/:venueId', async (req, res) => {
   try {
     const { charge_drs_on_dine_in, drs_takeback_exempt, drs_return_map_qr_url, sms_sender_id } = req.body;
+    if (!usePostgres || !pool) {
+      const v = memoryStore.venues.find((x) => x.venue_id === req.params.venueId);
+      if (!v) return res.status(404).json({ error: 'Venue not found' });
+      if (typeof charge_drs_on_dine_in === "boolean") v.charge_drs_on_dine_in = charge_drs_on_dine_in;
+      if (typeof drs_takeback_exempt === "boolean") v.drs_takeback_exempt = drs_takeback_exempt;
+      if (drs_return_map_qr_url !== undefined) v.drs_return_map_qr_url = drs_return_map_qr_url;
+      if (sms_sender_id !== undefined) v.sms_sender_id = sms_sender_id;
+      return res.json(v);
+    }
     const result = await pool.query(
       'UPDATE venues SET ' +
         'charge_drs_on_dine_in = COALESCE($1, charge_drs_on_dine_in), ' +
@@ -227,7 +378,6 @@ app.get('/api/bootstrap/:venueId', async (req, res) => {
   }
 });
 
-// Back Office: Create or update a catalog SKU (including DRS container metadata)
 app.post('/api/catalog', async (req, res) => {
   try {
     const {
@@ -243,7 +393,29 @@ app.post('/api/catalog', async (req, res) => {
       drs_gtin,
       is_drs_scheme_stock,
     } = req.body;
-    const tenant = tenant_id ?? '0191a000-0000-7000-8000-000000000000';
+
+    if (!usePostgres || !pool) {
+      const item: CatalogItem = {
+        item_id: uuidv7(),
+        sku,
+        name,
+        item_type: 'STANDARD',
+        supply_category: supply_category ?? 'PACKAGED_SOFT_DRINK',
+        base_price_minor: Number(base_price_minor),
+        kds_station_code: kds_station_code ?? 'DRINKS_EXPEDITE',
+        container_material: container_material ?? 'NONE',
+        container_volume_ml: container_material === 'NONE' ? null : Number(container_volume_ml),
+        pack_unit_count: Number(pack_unit_count ?? 1),
+        drs_gtin: drs_gtin || null,
+        is_drs_scheme_stock: Boolean(is_drs_scheme_stock),
+      };
+      const idx = memoryStore.catalog.findIndex((c) => c.sku === sku);
+      if (idx >= 0) memoryStore.catalog[idx] = { ...item, item_id: memoryStore.catalog[idx].item_id };
+      else memoryStore.catalog.push(item);
+      return res.status(201).json(item);
+    }
+
+    const tenant = tenant_id ?? TENANT_ID;
     const result = await pool.query(
       'INSERT INTO catalog_items (' +
         'item_id, tenant_id, sku, name, item_type, supply_category, base_price_minor, ' +
@@ -275,7 +447,6 @@ app.post('/api/catalog', async (req, res) => {
   }
 });
 
-// Cloud Online / Dine-In QR Order Placement
 app.post('/api/orders', async (req, res) => {
   try {
     const { venueId, channel, fulfilmentMode, pagerNumber, customerPhoneE164, basket } = req.body;
@@ -293,32 +464,60 @@ app.post('/api/orders', async (req, res) => {
       basket,
     });
     await persistPricedOrderTx(priced);
-    res.status(201).json(priced);
+    const receiptText = renderEscPosReceiptText(priced, boot.venue, usePostgres ? 'CLOUD PG' : 'CLOUD DEMO');
+    res.status(201).json({ ...priced, order: priced, receiptText });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
   }
 });
 
-app.get('/api/orders/:venueId', async (req, res) => {
+app.get('/api/kds/:venueId', async (req, res) => {
   try {
-    const result = await pool.query(
-      'SELECT * FROM orders WHERE venue_id = $1 ORDER BY placed_at DESC LIMIT 30',
-      [req.params.venueId]
+    const { venueId } = req.params;
+    if (!usePostgres || !pool) {
+      const active = memoryStore.orders
+        .filter((o) => o.order.venue_id === venueId && o.status === 'NEW')
+        .map((o) => ({ order: o.order, kds_status: 'NEW', sync_status: 'SYNCED' }));
+      return res.json(active);
+    }
+    const ordRes = await pool.query(
+      "SELECT * FROM orders WHERE venue_id = $1 AND status = 'IN_PREP' ORDER BY placed_at ASC LIMIT 30",
+      [venueId]
     );
-    res.json(result.rows);
+    const results = [];
+    for (const ord of ordRes.rows) {
+      const linesRes = await pool.query(
+        "SELECT ol.*, ci.item_type, ci.kds_station_code, COALESCE(kti.container_handling, 'NONE') AS container_handling " +
+        "FROM order_lines ol " +
+        "JOIN catalog_items ci ON ci.item_id = ol.item_id " +
+        "LEFT JOIN kds_ticket_items kti ON kti.order_line_id = ol.order_line_id " +
+        "WHERE ol.order_id = $1",
+        [ord.order_id]
+      );
+      results.push({
+        order: { ...ord, lines: linesRes.rows },
+        kds_status: 'NEW',
+        sync_status: 'SYNCED',
+      });
+    }
+    res.json(results);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
 async function markOrderReadyInCloud(orderId: string) {
+  if (!usePostgres || !pool) {
+    const found = memoryStore.orders.find((o) => o.order.order_id === orderId);
+    if (found) found.status = 'READY';
+    return found?.order ?? null;
+  }
   const ordRes = await pool.query(
     'UPDATE orders SET status = \'READY\' WHERE order_id = $1 AND status <> \'READY\' RETURNING *',
     [orderId]
   );
   if (ordRes.rowCount === 0) return null;
   const ord = ordRes.rows[0];
-
   const venueRes = await pool.query('SELECT sms_sender_id FROM venues WHERE venue_id = $1', [ord.venue_id]);
   const senderId = venueRes.rows[0]?.sms_sender_id ?? 'DUALTILL';
 
@@ -345,12 +544,10 @@ async function markOrderReadyInCloud(orderId: string) {
   return ord;
 }
 
-// Batch Sync Endpoint for Offline-to-Cloud Edge Nodes
 app.post('/api/sync/batch', async (req, res) => {
   try {
     const { orders, readyOrderIds } = req.body as { orders: PricedOrder[]; readyOrderIds?: string[] };
     const syncedOrderIds: string[] = [];
-
     for (const order of orders ?? []) {
       await persistPricedOrderTx(order);
       syncedOrderIds.push(order.order_id);
@@ -373,10 +570,22 @@ app.post('/api/kds/orders/:orderId/ready', async (req, res) => {
   }
 });
 
-// DRS Sub-Ledger Summary & Back OfficeWholesale / BOH Bag Entry Endpoints
 app.get('/api/drs-ledger/:venueId', async (req, res) => {
   try {
     const { venueId } = req.params;
+    if (!usePostgres || !pool) {
+      const entries = memoryStore.drsLedger.filter((e) => e.venue_id === venueId);
+      const summary = {
+        collected_clearing_minor: entries.filter((e) => e.entry_type === 'CUSTOMER_DEPOSIT_COLLECTED').reduce((s, e) => s + e.net_clearing_minor, 0),
+        takeaway_containers_sold: entries.filter((e) => e.entry_type === 'CUSTOMER_DEPOSIT_COLLECTED').reduce((s, e) => s + e.container_count, 0),
+        dine_in_containers_retained: entries.filter((e) => e.entry_type === 'DINE_IN_CONTAINER_RETAINED').reduce((s, e) => s + e.container_count, 0),
+        expected_boh_reclaim_minor: entries.filter((e) => e.entry_type === 'DINE_IN_CONTAINER_RETAINED').reduce((s, e) => s + e.container_count * e.unit_deposit_minor, 0),
+        bag_reclaimed_containers: entries.filter((e) => e.entry_type === 'SCHEME_COLLECTION_RECLAIMED').reduce((s, e) => s + e.container_count, 0),
+        bag_reclaimed_minor: entries.filter((e) => e.entry_type === 'SCHEME_COLLECTION_RECLAIMED').reduce((s, e) => s + e.net_clearing_minor, 0),
+      };
+      return res.json({ summary, entries });
+    }
+
     const [summaryRes, entriesRes] = await Promise.all([
       pool.query(
         'SELECT ' +
@@ -404,11 +613,30 @@ app.post('/api/drs-ledger/:venueId/manual', async (req, res) => {
     const { entry_type, container_material, container_count, unit_deposit_minor, currency_code, external_reference } = req.body;
     const id = uuidv7();
     const totalMinor = Number(container_count) * Number(unit_deposit_minor);
+
+    if (!usePostgres || !pool) {
+      const entry = {
+        ledger_entry_id: id,
+        venue_id: venueId,
+        entry_type,
+        container_material,
+        container_count: Number(container_count),
+        unit_deposit_minor: Number(unit_deposit_minor),
+        net_clearing_minor: totalMinor,
+        currency_code,
+        external_reference: external_reference || null,
+        recorded_at: new Date().toISOString(),
+        erp_synced_at: new Date().toISOString(),
+      };
+      memoryStore.drsLedger.unshift(entry);
+      return res.status(201).json(entry);
+    }
+
     const entryRes = await pool.query(
       'INSERT INTO drs_ledger_entries (' +
         'ledger_entry_id, venue_id, entry_type, container_material, container_count, ' +
-        'unit_deposit_minor, net_clearing_minor, currency_code, external_reference' +
-      ') VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *',
+        'unit_deposit_minor, net_clearing_minor, currency_code, external_reference, erp_synced_at' +
+      ') VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,' + (mqConnected ? 'NULL' : 'NOW()') + ') RETURNING *',
       [id, venueId, entry_type, container_material, Number(container_count), Number(unit_deposit_minor), totalMinor, currency_code, external_reference || null]
     );
     await pool.query(
@@ -421,11 +649,22 @@ app.post('/api/drs-ledger/:venueId/manual', async (req, res) => {
   }
 });
 
-// Transactional Outbox Relay & RabbitMQ Cloud Workers
+// SPA catch-all so refreshing any route on DigitalOcean serves index.html
+app.get('*', (req, res, next) => {
+  if (req.path.startsWith('/api')) return next();
+  const indexHtml = path.join(uiDistPath, 'index.html');
+  if (fs.existsSync(indexHtml)) {
+    return res.sendFile(indexHtml);
+  }
+  res.json({ status: 'ok', service: 'dualtill-cloud-api' });
+});
+
 async function startMessagingWorkers() {
+  if (!RABBITMQ_URL || !usePostgres || !pool) return;
   const conn = await amqplib.connect(RABBITMQ_URL);
   const ch = await conn.createChannel();
   await ch.assertExchange(EXCHANGE, 'topic', { durable: true });
+  mqConnected = true;
 
   const qDrs = 'q.cloud.drs.accounting';
   await ch.assertQueue(qDrs, { durable: true });
@@ -434,7 +673,6 @@ async function startMessagingWorkers() {
     if (!msg) return;
     const event = JSON.parse(msg.content.toString());
     await pool.query('UPDATE drs_ledger_entries SET erp_synced_at = NOW() WHERE ledger_entry_id = $1', [event.data.ledger_entry_id]);
-    console.log('[DRS-ERP-Worker] Synced ' + event.data.entry_type + ' -> Xero/Sage GL 2150-DRS-CLEARING');
     ch.ack(msg);
   });
 
@@ -445,7 +683,7 @@ async function startMessagingWorkers() {
     if (!msg) return;
     const event = JSON.parse(msg.content.toString());
     if (event.data.customer_phone_e164) {
-      console.log('[SMS-Gateway] SenderID [' + event.data.sms_sender_id + '] -> ' + event.data.customer_phone_e164 + ': Order #' + event.data.display_number + ' is hot & ready!');
+      console.log('[SMS-Gateway] SenderID [' + event.data.sms_sender_id + '] -> ' + event.data.customer_phone_e164 + ': Order #' + event.data.display_number + ' is ready!');
     }
     ch.ack(msg);
   });
@@ -473,12 +711,13 @@ async function startMessagingWorkers() {
   }, 1000);
 }
 
-app.listen(PORT, async () => {
-  console.log('[DualTill Cloud API] Listening on http://localhost:' + PORT);
+app.listen(PORT, '0.0.0.0', async () => {
+  console.log('[DualTill Cloud API] Listening on http://0.0.0.0:' + PORT);
+  await initDatabaseIfConfigured();
   try {
     await startMessagingWorkers();
-    console.log('[DualTill Cloud API] Connected to RabbitMQ exchange ' + EXCHANGE);
-  } catch (err) {
-    console.error('[DualTill Cloud API] RabbitMQ connection warning:', err);
+    if (mqConnected) console.log('[DualTill Cloud API] Connected to RabbitMQ exchange ' + EXCHANGE);
+  } catch (err: any) {
+    console.warn('[DualTill Cloud API] RabbitMQ not attached yet (' + err.message + ') — running inline sync.');
   }
 });

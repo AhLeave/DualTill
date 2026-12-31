@@ -1,9 +1,3 @@
-/**
- * @dualtill/core
- * Shared RFC 9562 UUIDv7 generator, largest-remainder combo VAT apportionment,
- * and Ireland (Re-turn) / UK (Exchange For Change) DRS pricing engine.
- */
-
 export type FulfilmentMode = 'EAT_IN' | 'TAKEAWAY' | 'PICKUP' | 'DELIVERY' | 'DRIVE_THRU';
 export type OrderChannel = 'POS' | 'KIOSK' | 'QR_TABLE' | 'WEB_PICKUP' | 'WEB_DELIVERY' | 'MARKETPLACE';
 export type ContainerHandling = 'NONE' | 'TRAY_OR_DECANT_KEEP_EMPTY' | 'BAG_SEALED_TAKEAWAY';
@@ -115,7 +109,6 @@ export interface PricedOrder {
   placed_at: string;
 }
 
-/** Generates time-ordered RFC 9562 UUIDv7 keys safe for offline Edge SQLite writes */
 export function uuidv7(): string {
   const bytes = new Uint8Array(16);
   globalThis.crypto.getRandomValues(bytes);
@@ -129,35 +122,24 @@ export function uuidv7(): string {
   bytes[6] = (bytes[6] & 0x0f) | 0x70;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  return (
-    hex.slice(0, 8) + '-' +
-    hex.slice(8, 12) + '-' +
-    hex.slice(12, 16) + '-' +
-    hex.slice(16, 20) + '-' +
-    hex.slice(20)
-  );
+  return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
 }
 
-/** Largest-remainder apportionment so bundle component gross cents/pence sum exactly */
 function apportionBundleMinor(targetGrossMinor: number, weights: number[]): number[] {
   const totalWeight = weights.reduce((acc, w) => acc + w, 0);
   if (totalWeight === 0) return weights.map(() => 0);
-
   const raw = weights.map((w) => (targetGrossMinor * w) / totalWeight);
   const floored = raw.map((val) => Math.floor(val));
   let remainder = targetGrossMinor - floored.reduce((acc, val) => acc + val, 0);
-
   const indicesByFraction = raw
     .map((val, idx) => ({ idx, frac: val - Math.floor(val) }))
     .sort((a, b) => b.frac - a.frac);
-
   for (let i = 0; i < remainder; i++) {
     floored[indicesByFraction[i].idx] += 1;
   }
   return floored;
 }
 
-/** Core order pricing, mixed-VAT combo apportionment & DRS calculation engine */
 export function calculateOrderPricing(params: {
   orderId?: string;
   idempotencyKey?: string;
@@ -207,10 +189,7 @@ export function calculateOrderPricing(params: {
         item.container_volume_ml! <= r.max_volume_ml
     );
     if (!rule) return { matchedRule: false, unitDepositMinor: 0 };
-    return {
-      matchedRule: true,
-      unitDepositMinor: rule.deposit_amount_minor * item.pack_unit_count,
-    };
+    return { matchedRule: true, unitDepositMinor: rule.deposit_amount_minor * item.pack_unit_count };
   };
 
   const chargeCustomerDrs = fulfilmentMode !== 'EAT_IN' || venue.charge_drs_on_dine_in;
@@ -228,7 +207,6 @@ export function calculateOrderPricing(params: {
     const vatRate = resolveVatRate(item.supply_category);
     const vatAmountMinor = Math.round(allocatedGrossMinor - allocatedGrossMinor / (1 + vatRate));
     const scheme = resolveSchemeDeposit(item);
-
     const drsUnitDepositMinor = scheme.matchedRule && chargeCustomerDrs ? scheme.unitDepositMinor : 0;
     const drsLineDepositMinor = drsUnitDepositMinor * qty;
 
@@ -335,24 +313,12 @@ export function calculateOrderPricing(params: {
 
       children.forEach((child, idx) => {
         lines.push(
-          buildChildOrStandardLine(
-            child.item,
-            child.qty,
-            allocations[idx],
-            parentLineId,
-            req.kitchen_notes ?? null
-          )
+          buildChildOrStandardLine(child.item, child.qty, allocations[idx], parentLineId, req.kitchen_notes ?? null)
         );
       });
     } else {
       lines.push(
-        buildChildOrStandardLine(
-          item,
-          req.quantity,
-          item.base_price_minor * req.quantity,
-          null,
-          req.kitchen_notes ?? null
-        )
+        buildChildOrStandardLine(item, req.quantity, item.base_price_minor * req.quantity, null, req.kitchen_notes ?? null)
       );
     }
   }
@@ -387,10 +353,7 @@ export function calculateOrderPricing(params: {
     vat_total_minor: vatTotalMinor,
     drs_deposit_total_minor: drsDepositTotalMinor,
     payable_total_minor: itemsGrossMinor + drsDepositTotalMinor,
-    vat_breakdown: Array.from(vatMap.entries()).map(([vat_rate, vals]) => ({
-      vat_rate,
-      ...vals,
-    })),
+    vat_breakdown: Array.from(vatMap.entries()).map(([vat_rate, vals]) => ({ vat_rate, ...vals })),
     lines,
     drs_ledger_drafts: drsLedgerDrafts,
     placed_at: new Date().toISOString(),
@@ -401,4 +364,50 @@ export function formatMinorCurrency(minor: number, currency: 'EUR' | 'GBP'): str
   const symbol = currency === 'EUR' ? '€' : '£';
   const sign = minor < 0 ? '-' : '';
   return sign + symbol + (Math.abs(minor) / 100).toFixed(2);
+}
+
+export function renderEscPosReceiptText(order: PricedOrder, venue: VenueConfig, modeLabel = "CLOUD"): string {
+  const cur = order.currency_code;
+  const divider = '------------------------------------------';
+  const itemLines = order.lines
+    .filter((l) => l.item_type === 'COMBO_PARENT' || l.parent_line_id === null)
+    .map((l) => {
+      if (l.item_type === 'COMBO_PARENT') {
+        const children = order.lines.filter((c) => c.parent_line_id === l.order_line_id);
+        const comboSum = children.reduce((s, c) => s + c.allocated_gross_minor, 0);
+        const childText = children.map((c) => '   + ' + c.quantity + 'x ' + c.name_snapshot).join('\n');
+        return l.quantity + 'x ' + l.name_snapshot.padEnd(26) + ' ' + formatMinorCurrency(comboSum, cur) + '\n' + childText;
+      }
+      return l.quantity + 'x ' + l.name_snapshot.padEnd(26) + ' ' + formatMinorCurrency(l.allocated_gross_minor, cur);
+    })
+    .join('\n');
+
+  const vatText = order.vat_breakdown
+    .map((v) => 'VAT ' + (v.vat_rate * 100).toFixed(1) + '% (on ' + formatMinorCurrency(v.gross_minor, cur) + '): ' + formatMinorCurrency(v.vat_minor, cur))
+    .join('\n');
+
+  const drsText =
+    order.drs_deposit_total_minor > 0
+      ? 'DRS Container Deposit (0% VAT):  ' + formatMinorCurrency(order.drs_deposit_total_minor, cur)
+      : 'DRS Container Deposit:           ' + formatMinorCurrency(0, cur) + ' (Eat-In)';
+
+  const footerQr =
+    venue.drs_takeback_exempt && venue.drs_return_map_qr_url
+      ? '\n[Take-Back Exempt Venue - Return Empty Containers]\n[ESC/POS QR]: ' + venue.drs_return_map_qr_url
+      : '';
+
+  return [
+    '=== ' + venue.name + ' ===',
+    'Order #' + order.display_number + ' | Mode: ' + order.fulfilment_mode + ' | ' + modeLabel,
+    divider,
+    itemLines,
+    divider,
+    'Items Subtotal (incl. VAT):      ' + formatMinorCurrency(order.items_gross_minor, cur),
+    order.discount_total_minor > 0 ? 'Combo Bundle Savings:           -' + formatMinorCurrency(order.discount_total_minor, cur) : null,
+    drsText,
+    'TOTAL PAID:                      ' + formatMinorCurrency(order.payable_total_minor, cur),
+    divider,
+    vatText,
+    footerQr,
+  ].filter(Boolean).join('\n');
 }

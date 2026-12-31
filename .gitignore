@@ -5,8 +5,7 @@ dist/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+bootstrap*.mjs
 npm-debug.log*
 .DS_Store
 Thumbs.db
-bootstrap*.mjs
-bootstrap*.mjs

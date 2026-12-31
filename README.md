@@ -2,7 +2,7 @@
 
 Repository: https://github.com/AhLeave/DualTill
 
-DualTill is an offline-resilient, event-driven hospitality and QSR platform built for the Ireland and UK markets. It handles in-store counter registers, online Click & Collect, Dine-In Table QR ordering, Kitchen Display Systems (KDS), ESC/POS thermal receipts, SOLT/Retekess coaster pagers, ComReg/Ofcom SMS alerts, and automated Deposit Return Scheme (DRS) & mixed-VAT combo apportionment.
+DualTill is an offline-resilient, event-driven hospitality and QSR platform built for the Ireland and UK markets. It unifies Counter POS registers, Online Click & Collect, Dine-In Table QR ordering, Kitchen Display Systems (KDS), ESC/POS thermal receipts, SOLT/Retekess coaster pagers, ComReg/Ofcom SMS alerts, and Deposit Return Scheme (DRS) & mixed-VAT combo apportionment.
 
 ## Regional Compliance Matrix
 
@@ -10,26 +10,14 @@ DualTill is an offline-resilient, event-driven hospitality and QSR platform buil
 - **UK: England, Scotland & NI (Exchange For Change — Launches 1 Oct 2027):** Flat £0.20 deposit across 150ml–3L PET/Aluminium/Steel containers, 20% hot/dine-in VAT, and 0% cold takeaway VAT.
 - **UK: Wales (Exchange For Change — Launches 1 Oct 2027):** Flat £0.20 on PET/cans plus £0.00 tracked single-use glass container reporting.
 
-## Monorepo Architecture
+## DigitalOcean App Platform Deployment
 
-- `packages/core` — Shared RFC 9562 UUIDv7 generator, largest-remainder combo VAT apportionment, and DRS rules engine.
-- `apps/cloud-api` — Express REST API, PostgreSQL 17 transactional outbox publisher, Xero/Sage DRS GL 2150 RabbitMQ worker, and SMS notification worker.
-- `apps/edge-node` — On-premise restaurant daemon using Node 22+ built-in `node:sqlite` for offline store-and-forward resilience, local `/ws/kds` WebSockets, ESC/POS spooling, and Retekess/SOLT coaster paging.
-- `apps/web-ui` — Unified React interface for Counter POS, Online Ordering, Live KDS Pass, DRS Sub-Ledger, and Back Office Administration.
-- `infra/` — PostgreSQL 17 DDL + Ireland/UK seed data (`infra/db/init.sql`) and DigitalOcean LON1 App Platform spec (`infra/digitalocean/app.yaml`).
+- **Automatic Build & Start:** Root `package.json` includes `"build"` (compiles `apps/web-ui/dist`) and `"start"` (boots `@dualtill/cloud-api` on `0.0.0.0:$PORT`), paired with `Procfile` (`web: npm start`).
+- **Zero-CLI Database Auto-Seed:** Attach a DigitalOcean Managed PostgreSQL 17 database (`DATABASE_URL`) in App Platform and `cloud-api` automatically applies `infra/db/init.sql` on first boot. If `DATABASE_URL` is not attached yet, `cloud-api` boots cleanly in Demo Memory Mode so your initial deploy always succeeds.
 
-## Local Quickstart (Requires Node.js 22.13+ and Docker)
+## Local Quickstart (Requires Node.js 22+ and Docker)
 
     npm run infra:up
     npm install
     npm run build:ui
     npm run dev
-
-Then open http://localhost:5173 (Vite dev) or http://localhost:4100 (Edge Node LAN tablet server).
-
-## DigitalOcean LON1 Pilot Deployment
-
-1. Provision Managed PostgreSQL 17 (`dualtill-db`) and a TLS-secured RabbitMQ 4 Droplet in `LON1`.
-2. Seed PostgreSQL: `psql "$DATABASE_URL" -f infra/db/init.sql`
-3. Update `VPC_ID`, `RABBITMQ_URL`, and `PILOT_SYNC_SECRET` in `infra/digitalocean/app.yaml`.
-4. Deploy via DigitalOcean CLI: `doctl apps create --spec infra/digitalocean/app.yaml`
