@@ -1,0 +1,49 @@
+name: dualtill-pilot
+region: lon
+
+databases:
+  - name: dualtill-db
+    engine: PG
+    version: "17"
+    production: true
+    cluster_name: dualtill-db
+
+services:
+  - name: cloud-api
+    github:
+      repo: AhLeave/DualTill
+      branch: main
+      deploy_on_push: true
+    build_command: npm install
+    run_command: npm run start -w @dualtill/cloud-api
+    environment_slug: node-js
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb
+    http_port: 4000
+    envs:
+      - key: CLOUD_API_PORT
+        value: "4000"
+      - key: DATABASE_URL
+        scope: RUN_TIME
+        value: ${dualtill-db.DATABASE_URL}
+      - key: RABBITMQ_URL
+        scope: RUN_TIME
+        type: SECRET
+        value: "amqps://dualtill:CHANGE_ME_STRONG_PASS@mq.yourdomain.com:5671"
+      - key: PILOT_SYNC_SECRET
+        scope: RUN_TIME
+        type: SECRET
+        value: "REPLACE_WITH_32_CHAR_SECRET"
+
+static_sites:
+  - name: web-ui
+    github:
+      repo: AhLeave/DualTill
+      branch: main
+      deploy_on_push: true
+    build_command: npm install && npm run build:ui
+    output_dir: apps/web-ui/dist
+    envs:
+      - key: VITE_CLOUD_API_URL
+        scope: BUILD_TIME
+        value: ${cloud-api.PUBLIC_URL}

@@ -1,0 +1,40 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: dualtill-postgres
+    environment:
+      POSTGRES_USER: dualtill
+      POSTGRES_PASSWORD: dualtill_dev_pw
+      POSTGRES_DB: dualtill
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./infra/db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dualtill -d dualtill"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:4.0-management-alpine
+    container_name: dualtill-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: dualtill
+      RABBITMQ_DEFAULT_PASS: dualtill_dev_pw
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - mq_data:/var/lib/rabbitmq
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    container_name: dualtill-valkey
+    ports:
+      - "6379:6379"
+
+volumes:
+  pg_data:
+  mq_data:

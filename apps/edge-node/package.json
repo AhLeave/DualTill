@@ -1,0 +1,23 @@
+{
+  "name": "@dualtill/edge-node",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch --no-warnings src/index.ts",
+    "start": "tsx --no-warnings src/index.ts"
+  },
+  "dependencies": {
+    "@dualtill/core": "*",
+    "amqplib": "^0.10.5",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/amqplib": "^0.10.7",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
+    "@types/ws": "^8.5.14"
+  }
+}
