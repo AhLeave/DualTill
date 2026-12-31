@@ -10,7 +10,7 @@
     "node": ">=22.0.0"
   },
   "workspaces": [
-    "packages/*",
+    "shared/*",
     "apps/*"
   ],
   "scripts": {

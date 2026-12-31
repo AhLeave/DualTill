@@ -16,7 +16,6 @@ const isLocalhost =
   typeof window !== 'undefined' &&
   (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 
-// Automatically uses same-origin when hosted on DigitalOcean App Platform (*.ondigitalocean.app)
 const CLOUD_URL =
   import.meta.env.VITE_CLOUD_API_URL ||
   (isLocalhost ? 'http://localhost:4000' : window.location.origin);

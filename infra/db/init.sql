@@ -175,7 +175,6 @@ CREATE TABLE IF NOT EXISTS outbox_events (
 
 CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox_events (created_at) WHERE published_at IS NULL;
 
--- SEED VENUES: DUBLIN (IE), LONDON (GB-ENG), CARDIFF (GB-WLS)
 INSERT INTO venues (venue_id, tenant_id, name, jurisdiction_code, currency_code, drs_takeback_exempt, charge_drs_on_dine_in, drs_return_map_qr_url, sms_sender_id) VALUES
 ('0191a000-1111-7000-8000-000000000001', '0191a000-0000-7000-8000-000000000000', 'DualTill Burger Co. — Dublin (IE)', 'IE', 'EUR', TRUE, FALSE, 'https://re-turn.ie/#WhereToReturn', 'DUALTILL'),
 ('0191a000-2222-7000-8000-000000000002', '0191a000-0000-7000-8000-000000000000', 'DualTill Burger Co. — London (UK)', 'GB-ENG', 'GBP', TRUE, FALSE, 'https://exchangeforchange.co.uk/return-points', 'DUALTILL'),

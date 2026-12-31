@@ -21,15 +21,11 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
-// DigitalOcean App Platform injects process.env.PORT (typically 8080)
 const PORT = Number(process.env.PORT || process.env.CLOUD_API_PORT || 4000);
 const DATABASE_URL = process.env.DATABASE_URL ?? '';
 const RABBITMQ_URL = process.env.RABBITMQ_URL ?? '';
 const EXCHANGE = 'pos.events.topic';
 
-// ============================================================================
-// IN-MEMORY FALLBACK STORE (Keeps DigitalOcean Green Before Attaching PG DB)
-// ============================================================================
 const TENANT_ID = '0191a000-0000-7000-8000-000000000000';
 const memoryStore = {
   venues: [
@@ -105,6 +101,10 @@ const pool = DATABASE_URL
     })
   : null;
 
+if (pool) {
+  pool.on('error', (err) => console.warn('[DualTill PG Pool Idle Warning]', err.message));
+}
+
 async function initDatabaseIfConfigured() {
   if (!pool) {
     console.log('[DualTill Cloud API] No DATABASE_URL set — running in Demo Memory Mode until PostgreSQL is attached.');
@@ -133,7 +133,6 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
 
-// Serve compiled React UI directly from Cloud API for single-service DigitalOcean deployments
 const uiDistPath = path.resolve(__dirname, '../../web-ui/dist');
 if (fs.existsSync(uiDistPath)) {
   app.use(express.static(uiDistPath));
@@ -649,7 +648,6 @@ app.post('/api/drs-ledger/:venueId/manual', async (req, res) => {
   }
 });
 
-// SPA catch-all so refreshing any route on DigitalOcean serves index.html
 app.get('*', (req, res, next) => {
   if (req.path.startsWith('/api')) return next();
   const indexHtml = path.join(uiDistPath, 'index.html');
